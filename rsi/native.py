@@ -27,28 +27,68 @@ def _git(root: Path, *args: str) -> str:
     return p.stdout.strip()
 
 
+def safe_path(path):
+    return (isinstance(path, str) and SAFE.fullmatch(path) is not None
+            and not path.startswith("/")
+            and all(part not in ("", ".", "..", ".git") for part in path.split("/")))
+
+
+def pinned_file(root: Path, revision: str, path: str) -> str:
+    if not isinstance(revision, str) or not REV.fullmatch(revision) or not safe_path(path):
+        raise GenerationError("invalid pinned file identity")
+    entry = _git(root, "ls-tree", revision, "--", path)
+    if not re.fullmatch(r"100(?:644|755) blob [0-9a-f]{40}\t" + re.escape(path), entry):
+        raise GenerationError("source is not a pinned regular blob: " + path)
+    file = root / path
+    if file.is_symlink() or not file.is_file() or file.resolve() != file:
+        raise GenerationError("unsafe checkout file: " + path)
+    data = subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=root)
+    if len(data) > 1_000_000 or file.read_bytes() != data:
+        raise GenerationError("checkout differs from pinned bytes: " + path)
+    return data.decode("utf-8")
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise GenerationError("duplicate registry key")
+        result[key] = value
+    return result
+
+
+def read_registry(root, revision):
+    manifest = json.loads(pinned_file(root, revision, "rsi/generators.json"),
+                          object_pairs_hook=unique_object)
+    if (not isinstance(manifest, dict) or set(manifest) != {"schema", "repository", "rules"}
+        or manifest["schema"] != SCHEMA or manifest["repository"] != REPOSITORY
+        or not isinstance(manifest["rules"], list) or len(manifest["rules"]) > 16):
+        raise GenerationError("invalid native registry")
+    return manifest["rules"]
+
+
 def validate_rule(rule: dict) -> None:
     if (not isinstance(rule, dict) or set(rule) !=
         {"id", "path", "before", "after", "benchmark", "tests"}):
         raise GenerationError("invalid generator rule")
     path = rule["path"]
-    if (not isinstance(path, str) or not SAFE.fullmatch(path)
-        or path.startswith("/") or any(part in ("", ".", "..") for part in path.split("/"))
-        or not path.endswith(".py") or path.startswith(("tests/", "rsi/", ".github/"))):
+    if (not safe_path(path) or not path.endswith(".py")
+        or path.startswith(("tests/", "rsi/", ".github/"))):
         raise GenerationError("unsafe source path")
     for key in ("id", "benchmark"):
         if not isinstance(rule[key], str) or not rule[key]:
             raise GenerationError("invalid rule metadata")
     if (not re.fullmatch(r"[a-z0-9-]{3,60}", rule["id"])
-        or not rule["benchmark"].startswith("rsi/")):
+        or rule["benchmark"] != "rsi/benchmark.py"):
         raise GenerationError("invalid rule identity or benchmark")
-    if (not isinstance(rule["tests"], list) or not rule["tests"]
-        or any(not isinstance(t, str) or not t.startswith("tests/test_")
-               or not t.endswith(".py") for t in rule["tests"])):
+    if (not isinstance(rule["tests"], list) or not 1 <= len(rule["tests"]) <= 25
+        or any(not safe_path(t) or not t.startswith("tests/test_")
+               or not t.endswith(".py") for t in rule["tests"])
+        or len(set(rule["tests"])) != len(rule["tests"])):
         raise GenerationError("invalid regression contract")
     old, new = rule["before"], rule["after"]
     if (not isinstance(old, str) or not 4 <= len(old) <= 2000
-        or not isinstance(new, str) or len(new) > 4000 or old == new
+        or not isinstance(new, str) or not 1 <= len(new) <= 4000 or old == new
         or "\x00" in old + new):
         raise GenerationError("invalid replacement")
 
@@ -56,14 +96,15 @@ def validate_rule(rule: dict) -> None:
 def propose(source: str, rule: dict, revision: str) -> dict | None:
     """Build a Git-applicable patch from a pinned source, never mutate it."""
     validate_rule(rule)
-    if not REV.fullmatch(revision):
+    if not isinstance(revision, str) or not REV.fullmatch(revision):
         raise GenerationError("unpinned revision")
     before = rule["before"]
     count = source.count(before)
-    if count == 0:
+    applied = source.count(rule["after"])
+    if applied == 1 and (count == 0 or (count == 1 and before in rule["after"])):
         return None
-    if count != 1:
-        raise GenerationError("ambiguous source anchor")
+    if count != 1 or applied:
+        raise GenerationError("stale or ambiguous source anchor")
     updated = source.replace(before, rule["after"], 1)
     if updated == source:
         return None
@@ -98,29 +139,23 @@ def generate(root: Path, revision: str | None = None) -> dict:
         raise GenerationError("source revision mismatch")
     if _git(root, "rev-parse", "--show-toplevel") != str(root):
         raise GenerationError("repository root mismatch")
-    manifest = json.loads((root / "rsi" / "generators.json").read_text())
-    if (set(manifest) != {"schema", "repository", "rules"}
-        or manifest["schema"] != SCHEMA or manifest["repository"] != REPOSITORY
-        or not isinstance(manifest["rules"], list) or len(manifest["rules"]) > 16):
-        raise GenerationError("invalid native registry")
+    pinned_file(root, actual, "rsi/native.py")
+    rules = read_registry(root, actual)
     seen = set()
     candidates = []
-    for rule in manifest["rules"]:
+    for rule in rules:
         validate_rule(rule)
         if rule["id"] in seen:
             raise GenerationError("duplicate generator ID")
         seen.add(rule["id"])
-        file = root / rule["path"]
-        if file.is_symlink() or not file.is_file() or not file.resolve().is_relative_to(root):
-            raise GenerationError("invalid source file")
-        if _git(root, "diff", "--name-only", "HEAD", "--", rule["path"]):
-            raise GenerationError("dirty source file")
-        source = file.read_text(encoding="utf-8")
-        if len(source) > 1_000_000:
-            raise GenerationError("source too large")
+        for path in (rule["benchmark"], *rule["tests"]):
+            pinned_file(root, actual, path)
+        source = pinned_file(root, actual, rule["path"])
         candidate = propose(source, rule, actual)
         if candidate:
             candidates.append(candidate)
+    if _git(root, "rev-parse", "HEAD") != actual:
+        raise GenerationError("source revision changed during discovery")
     return {"schema": SCHEMA, "repository": REPOSITORY, "source_revision": actual,
             "status": "GENERATED" if candidates else "NO_APPLICABLE_RULE",
             "candidates": sorted(candidates, key=lambda c: c["candidate_id"]),

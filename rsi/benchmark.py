@@ -11,7 +11,7 @@ from pathlib import Path
 from statistics import median
 import time
 
-from rsi.native import generate
+from rsi.native import GenerationError, generate, pinned_file, propose, read_registry
 
 
 def load(source: str):
@@ -22,10 +22,22 @@ def load(source: str):
 
 def benchmark(root: Path) -> dict:
     result = generate(root)
+    revision = result["source_revision"]
+    if not result["candidates"]:
+        return {"status": "NO_APPLICABLE_RULE", "source_revision": revision,
+                "repository": result["repository"], "promotion_authorized": False}
     if len(result["candidates"]) != 1:
-        return {"status": "NO_APPLICABLE_RULE", "candidates": len(result["candidates"])}
-    rule = json.loads((root / "rsi/generators.json").read_text())["rules"][0]
-    source = (root / rule["path"]).read_text(encoding="utf-8")
+        raise GenerationError("benchmark requires exactly one applicable candidate")
+    root = root.resolve()
+    expected = result["candidates"][0]
+    matches = []
+    for rule in read_registry(root, revision):
+        source = pinned_file(root, revision, rule["path"])
+        if propose(source, rule, revision) == expected:
+            matches.append((rule, source))
+    if len(matches) != 1 or expected["benchmark"] != "rsi/benchmark.py":
+        raise GenerationError("benchmark candidate identity mismatch")
+    rule, source = matches[0]
     updated = source.replace(rule["before"], rule["after"], 1)
     a, b = load(source), load(updated)
     test_cases = [
@@ -65,6 +77,12 @@ def benchmark(root: Path) -> dict:
     baseline = median(t["base"] for t in trials)
     candidate = median(t["candidate"] for t in trials)
     gain = baseline - candidate
+    paired = median(t["base"] - t["candidate"] for t in trials)
+    status = ("POSITIVE_MACHINE_MEASUREMENT" if paired > 0 and gain > 0
+              else "NONPOSITIVE_MEASUREMENT" if paired <= 0 and gain <= 0
+              else "MIXED_OR_NONPOSITIVE")
+    if generate(root, revision) != result:
+        raise GenerationError("candidate inputs changed during benchmark")
     return {
         "schema": "axiom-native-rsi/benchmark-v1",
         "source_revision": result["source_revision"],
@@ -78,12 +96,15 @@ def benchmark(root: Path) -> dict:
         "operations_per_sample": 100,
         "baseline_median_ns_per_op": baseline,
         "candidate_median_ns_per_op": candidate,
-        "paired_median_gain_ns_per_op": median(t["base"] - t["candidate"] for t in trials),
+        "paired_median_gain_ns_per_op": paired,
+        "paired_relative_gain_percentage": 100 * median(
+            (t["base"] - t["candidate"]) / t["base"] for t in trials),
+        "samples_ns_per_op": trials,
         "gain_percentage": 100 * gain / baseline if baseline > 0 else None,
         "quality_equivalent": True,
-        "positive_machine_gain": gain > 0,
+        "positive_machine_gain": paired > 0 and gain > 0,
         "promotion_authorized": False,
-        "status": "POSITIVE_MACHINE_MEASUREMENT" if gain > 0 else "NONPOSITIVE_MEASUREMENT",
+        "status": status,
     }
 
 

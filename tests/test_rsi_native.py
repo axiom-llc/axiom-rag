@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+from statistics import median
 
 import pytest
 from rsi.native import GenerationError, generate, propose, validate_rule
@@ -78,3 +79,51 @@ def test_independent_synthetic_holdout_has_equivalent_output():
     assert report["paired_samples"] == 11
     assert not report["promotion_authorized"]
     assert report["source_revision"] == generate(ROOT)["source_revision"]
+    pairs = report["samples_ns_per_op"]
+    assert len(pairs) == report["paired_samples"]
+    assert report["paired_relative_gain_percentage"] == 100 * median(
+        (p["base"] - p["candidate"]) / p["base"] for p in pairs)
+    assert report["paired_median_gain_ns_per_op"] == median(
+        p["base"] - p["candidate"] for p in pairs)
+
+
+def test_stale_anchor_is_not_exhaustion():
+    with pytest.raises(GenerationError, match="stale"):
+        propose("unrelated = True\n", RULE, REV)
+    for bad in ({**RULE, "after": ""},
+                {**RULE, "tests": ["tests/test_x/../../bad.py"]},
+                {**RULE, "tests": RULE["tests"] * 2}):
+        with pytest.raises(GenerationError):
+            validate_rule(bad)
+
+
+def test_pinned_inputs_and_exhaustion(tmp_path):
+    from rsi.benchmark import benchmark
+    paths = ["rsi/native.py", "rsi/generators.json", RULE["path"],
+             RULE["benchmark"], *RULE["tests"]]
+    _run("git", "init", "-q", cwd=tmp_path)
+    for name in paths:
+        dest = tmp_path / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes((ROOT / name).read_bytes())
+    def commit():
+        _run("git", "add", ".", cwd=tmp_path)
+        _run("git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+             "commit", "-qm", "fixture", cwd=tmp_path)
+    commit()
+    assert len(generate(tmp_path)["candidates"]) == 1
+    for name in paths:
+        file = tmp_path / name
+        raw = file.read_bytes()
+        file.write_bytes(raw + b"\n")
+        with pytest.raises(GenerationError):
+            generate(tmp_path)
+        file.write_bytes(raw)
+    (tmp_path / RULE["path"]).write_text(SOURCE.replace(RULE["before"], RULE["after"], 1))
+    commit()
+    result = generate(tmp_path)
+    assert result["status"] == "NO_APPLICABLE_RULE" and result["candidates"] == []
+    assert benchmark(tmp_path) == {"status": "NO_APPLICABLE_RULE",
+                                  "source_revision": result["source_revision"],
+                                  "repository": result["repository"],
+                                  "promotion_authorized": False}

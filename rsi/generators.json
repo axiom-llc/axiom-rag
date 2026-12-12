@@ -5,8 +5,8 @@
     {
       "id": "chunk-fixed-remove-redundant-slice",
       "path": "rag/chunker.py",
-      "before": "        if words[index : index + chunk_size]\n",
-      "after": "",
+      "before": "        for index in range(0, len(words), step)\n        if words[index : index + chunk_size]\n    ]\n",
+      "after": "        for index in range(0, len(words), step)\n    ]\n",
       "benchmark": "rsi/benchmark.py",
       "tests": [
         "tests/test_chunker.py",

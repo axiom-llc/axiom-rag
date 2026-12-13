@@ -16,7 +16,6 @@ def chunk_fixed(text: str, chunk_size: int, overlap: int) -> list[str]:
     return [
         " ".join(words[index : index + chunk_size])
         for index in range(0, len(words), step)
-        if words[index : index + chunk_size]
     ]
 
 
